@@ -24,8 +24,12 @@ CREATE TYPE IF NOT EXISTS METRIC_TYPE AS ENUM ('gauge', 'counter', 'histogram')
 // COUNTER - u64
 // GAUGE - f64, i64, u64, duration
 // HISTOGRAM - f64, duration
+//
+// ts is a writer managed timestamp, this is because we want to ensure that the timestamp is always increasing
+// duckdb does not seem to have anything which can be used to ensure this.
 const CREATE_RAW_METRIC_TABLE: &str = r#"
 CREATE TABLE IF NOT EXISTS metrics_raw (
+    ts UBIGINT NOT NULL,
     timestamp TIMESTAMPTZ NOT NULL,
     run_id UHUGEINT NOT NULL,
     scenario_name TEXT NOT NULL,
@@ -42,6 +46,7 @@ CREATE TABLE IF NOT EXISTS metrics_raw (
 // metric_value is the sum of all values up to the current timestamp
 const CREATE_COUNTER_METRICS_TABLE: &str = r#"
 CREATE TABLE IF NOT EXISTS metrics_counter (
+    until_ts UBIGINT,
     timestamp TIMESTAMPTZ NOT NULL,
     run_id UHUGEINT NOT NULL,
     scenario_name TEXT NOT NULL,
@@ -57,6 +62,7 @@ CREATE TABLE IF NOT EXISTS metrics_counter (
 // metric_value is the maximum value recorded in the 1 second window of the timestamp
 const CREATE_GAUGE_METRICS_TABLE: &str = r#"
 CREATE TABLE IF NOT EXISTS metrics_gauge (
+    until_ts UBIGINT,
     timestamp TIMESTAMPTZ NOT NULL,
     run_id UHUGEINT NOT NULL,
     scenario_name TEXT NOT NULL,
@@ -72,6 +78,7 @@ CREATE TABLE IF NOT EXISTS metrics_gauge (
 // metric_value is json encoded value, the schema for this json depends on the datasketch t-digest output
 const CREATE_HISTOGRAM_METRICS_TABLE: &str = r#"
 CREATE TABLE IF NOT EXISTS metrics_histogram (
+    until_ts UBIGINT,
     timestamp TIMESTAMPTZ NOT NULL,
     run_id UHUGEINT NOT NULL,
     scenario_name TEXT NOT NULL,
@@ -129,16 +136,32 @@ VALUES (?, ?, ?, ?, ?, ?)
 pub(crate) const MERGE_METRIC_COUNTER: &str = r#"
 MERGE INTO metrics_counter AS target
 USING (
-    WITH last_ts AS ( SELECT COALESCE(MAX(timestamp), TIMESTAMPTZ '1970-01-01') AS last_update FROM metrics_counter ),
-    delta_raw AS ( SELECT r.* FROM metrics_raw r CROSS JOIN last_ts WHERE r.metric_type = 'counter' AND r.timestamp >= last_update ),
+    WITH last_ts AS ( SELECT COALESCE(MAX(until_ts), 0) AS last_update FROM metrics_counter ),
+    delta_raw AS ( SELECT r.* FROM metrics_raw r CROSS JOIN last_ts WHERE r.metric_type = 'counter' AND r.ts > last_update ),
+    latest_ts AS ( SELECT MAX(ts) AS latest_update FROM delta_raw ),
+    src_base AS (
+        SELECT
+            date_trunc('second', timestamp) AS timestamp,
+            run_id,
+            scenario_name,
+            executor_id,
+            metric_name,
+            metric_attributes,
+            SUM(metric_value.u64) AS metric_value
+        FROM delta_raw
+        GROUP BY
+            date_trunc('second', timestamp),
+            run_id,
+            scenario_name,
+            executor_id,
+            metric_name,
+            metric_attributes
+    )
     SELECT
-        date_trunc('second', timestamp) AS timestamp,
-        run_id, scenario_name, executor_id, metric_name, metric_attributes,
-        SUM(metric_value.u64) AS metric_value
-    FROM delta_raw
-    GROUP BY
-        date_trunc('second', timestamp),
-        run_id, scenario_name, executor_id, metric_name, metric_attributes
+        latest_ts.latest_update as until_ts,
+        src_base.*
+    FROM src_base
+    CROSS JOIN latest_ts
 ) AS src
 ON target.timestamp          = src.timestamp
    AND target.run_id         = src.run_id
@@ -147,27 +170,27 @@ ON target.timestamp          = src.timestamp
    AND target.metric_name    = src.metric_name
    AND target.metric_attributes = src.metric_attributes
 WHEN MATCHED THEN
-    UPDATE SET metric_value = src.metric_value
+    UPDATE SET metric_value = target.metric_value + src.metric_value
 WHEN NOT MATCHED THEN
-    INSERT ( timestamp, run_id, scenario_name, executor_id, metric_name, metric_attributes, metric_value )
-    VALUES ( src.timestamp, src.run_id, src.scenario_name, src.executor_id, src.metric_name, src.metric_attributes, src.metric_value );
+    INSERT ( until_ts, timestamp, run_id, scenario_name, executor_id, metric_name, metric_attributes, metric_value )
+    VALUES ( src.until_ts, src.timestamp, src.run_id, src.scenario_name, src.executor_id, src.metric_name, src.metric_attributes, src.metric_value );
 "#;
 
 pub(crate) const MERGE_METRIC_GAUGE: &str = r#"
 MERGE INTO metrics_gauge AS target
 USING (
-    WITH last_ts AS (
-        SELECT COALESCE(MAX(timestamp), TIMESTAMPTZ '1970-01-01') AS last_update
-        FROM metrics_gauge
-    ),
+    WITH last_ts AS ( SELECT COALESCE(MAX(until_ts), 0) AS last_update FROM metrics_gauge ),
     delta_raw AS (
         SELECT r.*
         FROM metrics_raw r
         CROSS JOIN last_ts
         WHERE r.metric_type = 'gauge'
-          AND r.timestamp >= last_update
+          AND r.ts >= last_update
     ),
-    agg AS (
+    latest_ts AS (
+        SELECT MAX(ts) AS latest_update FROM delta_raw
+    ),
+    agg_base AS (
         SELECT
             date_trunc('second', timestamp) AS timestamp,
             run_id,
@@ -187,30 +210,37 @@ USING (
             executor_id,
             metric_name,
             metric_attributes
+    ),
+    agg AS (
+        SELECT
+            timestamp, run_id, scenario_name, executor_id, metric_name, metric_attributes,
+            union_value(f64 := max_f64)::UNION(f64 DOUBLE, i64 BIGINT, u64 UBIGINT, duration UBIGINT) AS metric_value
+        FROM agg_base
+        WHERE max_f64 IS NOT NULL
+        UNION ALL
+        SELECT
+            timestamp, run_id, scenario_name, executor_id, metric_name, metric_attributes,
+            union_value(i64 := max_i64)::UNION(f64 DOUBLE, i64 BIGINT, u64 UBIGINT, duration UBIGINT) AS metric_value
+        FROM agg_base
+        WHERE max_i64 IS NOT NULL
+        UNION ALL
+        SELECT
+            timestamp, run_id, scenario_name, executor_id, metric_name, metric_attributes,
+            union_value(u64 := max_u64)::UNION(f64 DOUBLE, i64 BIGINT, u64 UBIGINT, duration UBIGINT) AS metric_value
+        FROM agg_base
+        WHERE max_u64 IS NOT NULL
+        UNION ALL
+        SELECT
+            timestamp, run_id, scenario_name, executor_id, metric_name, metric_attributes,
+            union_value(duration := max_duration)::UNION(f64 DOUBLE, i64 BIGINT, u64 UBIGINT, duration UBIGINT) AS metric_value
+        FROM agg_base
+        WHERE max_duration IS NOT NULL
     )
     SELECT
-        timestamp, run_id, scenario_name, executor_id, metric_name, metric_attributes,
-        union_value(f64 := max_f64)::UNION(f64 DOUBLE, i64 BIGINT, u64 UBIGINT, duration UBIGINT) AS metric_value
+        latest_ts.latest_update as until_ts,
+        agg.*
     FROM agg
-    WHERE max_f64 IS NOT NULL
-    UNION ALL
-    SELECT
-        timestamp, run_id, scenario_name, executor_id, metric_name, metric_attributes,
-        union_value(i64 := max_i64)::UNION(f64 DOUBLE, i64 BIGINT, u64 UBIGINT, duration UBIGINT) AS metric_value
-    FROM agg
-    WHERE max_i64 IS NOT NULL
-    UNION ALL
-    SELECT
-        timestamp, run_id, scenario_name, executor_id, metric_name, metric_attributes,
-        union_value(u64 := max_u64)::UNION(f64 DOUBLE, i64 BIGINT, u64 UBIGINT, duration UBIGINT) AS metric_value
-    FROM agg
-    WHERE max_u64 IS NOT NULL
-    UNION ALL
-    SELECT
-        timestamp, run_id, scenario_name, executor_id, metric_name, metric_attributes,
-        union_value(duration := max_duration)::UNION(f64 DOUBLE, i64 BIGINT, u64 UBIGINT, duration UBIGINT) AS metric_value
-    FROM agg
-    WHERE max_duration IS NOT NULL
+    CROSS JOIN latest_ts
 ) AS src
 ON target.timestamp          = src.timestamp
    AND target.run_id         = src.run_id
@@ -219,61 +249,47 @@ ON target.timestamp          = src.timestamp
    AND target.metric_name    = src.metric_name
    AND target.metric_attributes = src.metric_attributes
 WHEN MATCHED THEN
-    UPDATE SET metric_value = src.metric_value
+    UPDATE SET metric_value = greatest(target.metric_value, src.metric_value)
 WHEN NOT MATCHED THEN
-    INSERT (
-        timestamp,
-        run_id,
-        scenario_name,
-        executor_id,
-        metric_name,
-        metric_attributes,
-        metric_value
-    )
-    VALUES (
-        src.timestamp,
-        src.run_id,
-        src.scenario_name,
-        src.executor_id,
-        src.metric_name,
-        src.metric_attributes,
-        src.metric_value
-    );
+    INSERT ( until_ts, timestamp, run_id, scenario_name, executor_id, metric_name, metric_attributes, metric_value ) VALUES
+    ( src.until_ts, src.timestamp, src.run_id, src.scenario_name, src.executor_id, src.metric_name, src.metric_attributes, src.metric_value );
 "#;
 
 pub(crate) const MERGE_METRIC_HISTOGRAM: &str = r#"
 MERGE INTO metrics_histogram AS target
 USING (
-    WITH last_ts AS ( SELECT COALESCE(MAX(timestamp), TIMESTAMPTZ '1970-01-01') AS last_update FROM metrics_histogram ),
-    delta_raw AS ( SELECT r.* FROM metrics_raw r CROSS JOIN last_ts WHERE r.metric_type = 'histogram' AND r.timestamp >= last_update ),
-    agg as (
+    WITH last_ts AS ( SELECT COALESCE(MAX(until_ts), 0) AS last_update FROM metrics_histogram ),
+    delta_raw AS ( SELECT r.* FROM metrics_raw r CROSS JOIN last_ts WHERE r.metric_type = 'histogram' AND r.ts >= last_update ),
+    latest_ts AS ( SELECT MAX(ts) AS latest_update FROM delta_raw ),
+    agg_base as (
         SELECT
             date_trunc('second', timestamp) AS timestamp,
             run_id, scenario_name, executor_id, metric_name, metric_attributes,
-            datasketch_tdigest(
-                10,
-                metric_value.f64
-            ) AS digest_f64,
-            datasketch_tdigest(
-                10,
-                metric_value.duration::DOUBLE
-            ) AS digest_duration
+            array_agg(metric_value.f64) AS f64_list,
+            array_agg(metric_value.duration::DOUBLE) AS duration_list,
         FROM delta_raw
         GROUP BY
             date_trunc('second', timestamp),
             run_id, scenario_name, executor_id, metric_name, metric_attributes
     )
+    agg AS (
+        SELECT
+            timestamp, run_id, scenario_name, executor_id, metric_name, metric_attributes, 'f64' as metric_tag,
+            digest_f64 AS metric_value
+        FROM agg
+        WHERE digest_f64 IS NOT NULL
+        UNION ALL
+        SELECT
+            timestamp, run_id, scenario_name, executor_id, metric_name, metric_attributes, 'duration' as metric_tag,
+            digest_duration AS metric_value
+        FROM agg
+        WHERE digest_duration IS NOT NULL
+    )
     SELECT
-        timestamp, run_id, scenario_name, executor_id, metric_name, metric_attributes, 'f64' as metric_tag,
-        digest_f64 AS metric_value
+        latest_ts.latest_update as until_ts,
+        agg.*
     FROM agg
-    WHERE digest_f64 IS NOT NULL
-    UNION ALL
-    SELECT
-        timestamp, run_id, scenario_name, executor_id, metric_name, metric_attributes, 'duration' as metric_tag,
-        digest_duration AS metric_value
-    FROM agg
-    WHERE digest_duration IS NOT NULL
+    CROSS JOIN latest_ts
 ) AS src
 ON target.timestamp          = src.timestamp
    AND target.run_id         = src.run_id
@@ -284,8 +300,8 @@ ON target.timestamp          = src.timestamp
 WHEN MATCHED THEN
     UPDATE SET metric_value = src.metric_value
 WHEN NOT MATCHED THEN
-    INSERT ( timestamp, run_id, scenario_name, executor_id, metric_name, metric_attributes, metric_tag, metric_value )
-    VALUES ( src.timestamp, src.run_id, src.scenario_name, src.executor_id, src.metric_name, src.metric_attributes, src.metric_tag, src.metric_value );
+    INSERT ( until_ts, timestamp, run_id, scenario_name, executor_id, metric_name, metric_attributes, metric_tag, metric_value )
+    VALUES ( src.until_ts, src.timestamp, src.run_id, src.scenario_name, src.executor_id, src.metric_name, src.metric_attributes, src.metric_tag, src.metric_value );
 "#;
 
 pub struct DatabaseConn {
